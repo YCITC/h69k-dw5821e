@@ -1,0 +1,115 @@
+# h69k-dw5821e
+
+這個 repo 記錄 Hinlink H69K（RK3568）在 iStoreOS 25.12.6（OpenWrt，apk 套件管理）上的設定與排查過程，搭配的 4G 模組是 Dell DW5821e（Foxconn T77W968，Snapdragon X20）。內容包括：
+
+- LAN DHCP、改成純 LAN
+- 讓模組脫離 Factory Test Mode（FTM）
+- 切換到 GCF carrier config，註冊中華電信
+- 建立 4G WAN
+- 載波聚合排查、鎖定頻段、測試天線
+
+## 環境
+
+| 項目 | 內容 |
+|---|---|
+| 主機 | Hinlink H69K + HINLINK-X6K-LTE_V3 擴充板（M.2 Key-B，4 根外接天線） |
+| 系統 | iStoreOS 25.12.6（OpenWrt），ModemManager 1.24，libqmi 1.36（basic collection） |
+| 模組 | Dell DW5821e / Foxconn T77W968，USB `413c:81d7`，MBIM 模式 |
+| 韌體 | `T77W968.F1.0.0.5.2.GC.013`（carrier config 由 Verizon 切成 GCF） |
+| SIM | 中華電信，只有 LTE |
+
+## 檔案
+
+### `h69k-enable-lan-dhcp.md`
+
+完整的操作步驟（Step 1–43），由本 repo 作者在排查時逐步記錄。分成 Part 1–7，每一步都附指令、輸出和還原方法。
+
+### `scripts/`
+
+這些是在排查時自己寫的 Python 腳本，在 H69K 上用 `python3`（OpenWrt 套件 `python3`、`python3-pyserial`）執行，透過模組的 DIAG 埠（`/dev/ttyUSB3`）操作。
+
+| 檔案 | 用途 | 會不會寫入模組 |
+|---|---|---|
+| `diag_nv_read.py` | 用 DIAG `NV_READ_F`（0x26）讀 NV item。內含 HDLC 編解碼、CRC-16/X.25，以及 raw tty 讀寫；pyserial 設定 DTR 時會回 EPIPE，所以改用 raw tty | 否 |
+| `diag_nv_write.py` | 用 DIAG `NV_WRITE_F`（0x27）寫入 NV item 的第一個 byte，寫前寫後各讀一次 | **是** |
+| `diag_cmd.py` | 送出一個原始的 DIAG 封包（hex），印出回應 | 看送什麼封包 |
+| `diag_efs_read.py` | 透過 EFS2 subsystem（0x13）的 OPEN、READ（cmd 4）、CLOSE，從 EFS 複製一個檔案出來 | 否 |
+| `at_query.py` | 用 raw tty 送 AT 指令。ModemManager 佔用 AT 埠時會讀不到回應，這種情況請改用 `mmcli --command`（MM 要開 debug 模式） | 看送什麼指令 |
+
+封包格式的參考來源：
+
+- [bkerler/edl `qc_diag.py`](https://github.com/bkerler/edl/blob/2ce7cf2d8e7767e0d7f1bba9b25905a5095f85c4/edlclient/Tools/qc_diag.py)：EFS2 指令編號、`efs_open`、`efs_close`、`efs_read` 的封包格式。注意 edl 的 `efs_read` 誤用了 cmd 5（WRITE），本 repo 改用 cmd 4。
+- [P1sec/QCSuper `efs_shell_commands`](https://github.com/P1sec/QCSuper/tree/65e14771804cec8fe70ffb55552da9d85721f0eb/src/qcsuper/modules/efs_shell_commands)：EFS 的 OPEN、WRITE、CLOSE、UNLINK 封包格式（`put.py`、`rm.py`）
+
+### `backup/`
+
+用 `scripts/diag_efs_read.py` 從本機模組的 EFS 讀出來的檔案，內容都沒有改過。這些是 Foxconn 和 Qualcomm 的原廠資料，放在這裡只是為了備份和比對。
+
+| 檔案 | 模組上的來源路徑 | 大小 | MD5 |
+|---|---|---|---|
+| `00028874-stock-from-modem.bin` | `/nv/item_files/rfnv/00028874`（使用中的 LTE CA 組合表，NV 28874 `RFNV_LTE_CA_BW_CLASS_COMBO_I`） | 1272 | `4ca87cb396836bad6633660607017fb7` |
+| `fx-00028874_2ant` | `/fx/00028874_2ant`（Foxconn 原廠的 2 天線組合表） | 1272 | `4ca87cb396836bad6633660607017fb7` |
+| `fx-00028874_4ant` | `/fx/00028874_4ant`（Foxconn 原廠的 4 天線組合表） | 2598 | `5ddacfb9ec21a604e67fd16e826f1603` |
+| （未收錄）`policyman-carrier_policy.xml` | `/policyman/carrier_policy.xml` | 44245 | `04da867e2ec314dd6d94f447c16f07be` |
+
+比對結果：
+
+- 使用中的組合表和 `/fx/00028874_2ant` 完全相同，所以這張模組目前用的是 2 天線版。這和 `AT^DEBUG?` 顯示的 `rx_diversity: 3`（只開 2 路接收）一致。
+- `/fx/00028874_4ant` 和社群 repo [1alessandro1/Combo-00028874-DW5821e](https://github.com/1alessandro1/Combo-00028874-DW5821e) 的 `00028874_from_EFS/00028874_4ant` 完全相同。
+- 使用中的組合表也和同一個 repo 的 `00028874-dw5821e-originale` 完全相同。
+
+`carrier_policy.xml` 由廠商撰寫，可能有著作權疑慮，所以這個 repo 不收錄，只列出 MD5。需要的話可以從自己的模組讀出來：
+
+```sh
+python3 scripts/diag_efs_read.py /dev/ttyUSB3 /policyman/carrier_policy.xml carrier_policy.xml
+```
+
+## 重要結果摘要
+
+| 項目 | 結果 | 文件位置 |
+|---|---|---|
+| 模組沒有出現 MBIM 介面 | `/etc/usb-mode.json` 裡 `413c:81d7` 的規則（`"config": 0`）會讓 USB 停在未設定狀態，刪掉那條規則就好 | Part 4 |
+| 模組停在 FTM（CFUN=5） | 把 NV 2497（Foxconn QTUNER 旗標）從 `0x4C` 寫成 `0x01`，再 reset | Part 5 |
+| 無法註冊中華電信 | 用 PDC 把 carrier config 從 Verizon 切成 GCF | Part 5 Step 33 |
+| 速度 72 Mbps | PCell 是 B8 10 MHz、RI 1。用 `AT^SLBAND=LTE,2,1,3,7` 鎖頻後，PCell 變成 B3 20 MHz、RI 2，速度約 96 Mbps | Part 7 Step 38–40 |
+| 4 根天線只用到 2 根 | 逐根拔天線測試，確認只有 chain 0、1 有作用，原因是模組用的是 2 天線組合表 | Step 41–43 |
+
+## 參考資料
+
+### DW5821e / T77W968 社群文件
+
+- [1alessandro1/DW5821e-T77W968-documentation](https://github.com/1alessandro1/DW5821e-T77W968-documentation/blob/a1088ec1ca26054a3057885699edafd3447ea062/README.md)：FTM 與 NV 2497（`at^nv=2497,1,"01"`）、`AT^BAND_PREF_EXT`、EARFCN/PCI lock、fastboot 重建 EFS、XQCN 還原
+- [1alessandro1/Combo-00028874-DW5821e](https://github.com/1alessandro1/Combo-00028874-DW5821e)：2 天線、4 天線組合表，以及更換步驟（README L42–44）
+  - [commit 6355ff86](https://github.com/1alessandro1/Combo-00028874-DW5821e/commit/6355ff86)：`_4ant` 來自模組 `/fx` 底下的原廠檔
+  - [Releases](https://github.com/1alessandro1/Combo-00028874-DW5821e/releases)
+- [lastik9/openwrt-dell-dw5821e](https://github.com/lastik9/openwrt-dell-dw5821e/blob/17fd95dd2787c6d310c86a2a3b02ab5df67a04e2/README.en.md)：OpenWrt 上使用 DW5821e；改頻段後要 reset 模組才會生效
+- [Modem rakitan DW5821e（印尼文教學）](https://www.satriadykomunikasi.eu.org/2023/03/modem-rakitan.html)：備份 `/fx/00028874_2ant`、`_4ant`，以及換成 4 天線版的步驟
+
+### 頻段設定
+
+- [obsy/modemband `413c81d7`](https://github.com/obsy/modemband/blob/0a70ccfd06cd5915574b8b709ec841558f738b8a/modemband/files/usr/share/modemband/413c81d7)、[`_foxconn_common1`](https://github.com/obsy/modemband/blob/0a70ccfd06cd5915574b8b709ec841558f738b8a/modemband/files/usr/share/modemband/_foxconn_common1)：`AT^SLBAND` 的格式
+- [wirelessjoint t=2809](https://wirelessjoint.com/viewtopic.php?t=2809)：`AT^SLBAND=LTE,1|2,...` 的意義、用不帶參數的 `AT^SLBAND` 還原（透過 archive.org 查閱）
+
+### ModemManager / libqmi
+
+- [ModemManager 1.24.0 `mm-shared-qmi.c`](https://gitlab.freedesktop.org/mobile-broadband/ModemManager/-/blob/1.24.0/src/mm-shared-qmi.c)：`--set-current-bands` 的實作
+- [ModemManager 1.24.0 `mm-broadband-modem-mbim.c`](https://gitlab.freedesktop.org/mobile-broadband/ModemManager/-/blob/1.24.0/src/mm-broadband-modem-mbim.c)
+- [libqmi 1.36.0 `qmicli-nas.c`](https://gitlab.freedesktop.org/mobile-broadband/libqmi/-/blob/1.36.0/src/qmicli/qmicli-nas.c)：`--nas-set-system-selection-preference` 不支援設定頻段
+- [libqmi 1.36.0 `qmi-collection-basic.json`](https://gitlab.freedesktop.org/mobile-broadband/libqmi/-/blob/1.36.0/data/qmi-collection-basic.json)
+- [openwrt/packages `modemmanager.sh`](https://github.com/openwrt/packages/blob/master/net/modemmanager/files/lib/netifd/proto/modemmanager.sh)
+
+### Qualcomm DIAG / NV 28874
+
+- [HandyMenny/uecapabilityparser `ImportNvItem.kt`](https://github.com/HandyMenny/uecapabilityparser/blob/8e32ffc440d15a53dfbe29018eea725619dee99a/src/main/java/it/smartphonecombo/uecapabilityparser/importer/ImportNvItem.kt)：NV 28874 的格式
+- [bkerler/edl `qc_diag.py`](https://github.com/bkerler/edl/blob/2ce7cf2d8e7767e0d7f1bba9b25905a5095f85c4/edlclient/Tools/qc_diag.py)
+- [P1sec/QCSuper](https://github.com/P1sec/QCSuper/tree/65e14771804cec8fe70ffb55552da9d85721f0eb)
+
+### 論壇
+
+- [MikroTik forum t=204966](https://forum.mikrotik.com/viewtopic.php?t=204966)：DW5821e 的 `rx_diversity: 15`（4 路接收）輸出範例
+- [Whirlpool ROOter thread](https://forums.whirlpool.net.au/archive/3vx1k1r3-33)：「覆蓋 00028874 後 4x4 diversity 啟用」，只看過搜尋摘要，原文未驗證
+
+## 免責
+
+- NV 和 EFS 寫入有可能讓模組無法開機。寫入前請先備份，並確認有還原方法。
+- `backup/` 裡的檔案版權屬於原廠，這裡只用於備份和研究比對。

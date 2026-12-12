@@ -1,0 +1,927 @@
+# H69K (iStoreOS) 網路設定與排查：LAN DHCP、純 LAN、4G 模組（脫離 FTM、4G WAN）
+
+環境：H69K，iStoreOS 25.12.6（rockchip/armv8）；筆電 Ubuntu + NetworkManager，用 USB 網卡 `enx6c1ff725d661` 接 H69K。
+
+## 症狀
+
+- iStoreOS 首頁顯示「地址分配錯誤」
+- 筆電接上 H69K 後一直停在 `connecting (getting IP configuration)`，拿不到 IPv4
+
+## H69K 網口對應（原始：主路由模式）
+
+| 機身印刷 | 介面 | MAC | 角色 |
+|---|---|---|---|
+| ETH0 | `eth0` | `7e:32:6b:2e:10:86` | WAN（接光貓） |
+| ETH1 | `eth1` | `7e:32:6b:2e:10:87` | LAN（`br-lan`） |
+| ETH2 | `eth2` | `7e:32:6b:2e:10:89` | LAN（`br-lan`） |
+
+機身印刷與系統介面名稱一致。
+
+LAN IP：`192.168.100.1/24`
+
+---
+
+## Part 1：在沒有 DHCP 的情況下連進 H69K
+
+### Step 1. 確認筆電有線網卡的狀態
+
+```sh
+ip -br link
+nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device
+```
+
+找出接 H69K 的網卡，例如 `enx6c1ff725d661`。若它是 `UP` 但狀態停在 `connecting (getting IP configuration)`，表示線路通、但沒拿到 DHCP。
+
+### Step 2. 用 IPv6 link-local 找出線另一端的設備
+
+不需要 IPv4，只要線路通就能用 IPv6 multicast 找到對方：
+
+```sh
+ping -6 -c1 ff02::2%enx6c1ff725d661     # all-routers
+ip -6 neigh show dev enx6c1ff725d661
+```
+
+結果：`fe80::7c32:6bff:fe2e:1087`，即 H69K。
+
+### Step 3. 確認接到的是 LAN 口還是 WAN 口
+
+```sh
+# SSH banner
+timeout 5 bash -c 'exec 3<>/dev/tcp/fe80::7c32:6bff:fe2e:1087%enx6c1ff725d661/22 && head -c 20 <&3'
+```
+
+- 回應 `SSH-2.0-dropbear`：LAN 口
+- `Connection refused`：WAN 口（防火牆擋掉），要換口
+
+本例中 `…10:86`（eth0）是 WAN，`…10:87`（eth1）是 LAN。
+
+### Step 4. 給筆電一個暫時的固定 IP，避免介面一直重設
+
+DHCP 每 45 秒失敗一次，NetworkManager 會把介面重設，連 link-local 位址也會被清掉，導致 ssh 出現 `Network is unreachable`。建一個暫時 profile：
+
+```sh
+nmcli con add type ethernet ifname enx6c1ff725d661 con-name h69k-debug autoconnect no \
+  ipv4.method manual ipv4.addresses 192.168.100.100/24 ipv4.never-default yes \
+  ipv6.method link-local
+nmcli con up h69k-debug
+ping -c2 192.168.100.1
+```
+
+`ipv4.never-default yes` 讓筆電仍走 Wi-Fi 上網，不受影響。
+
+### Step 5. SSH 進入 H69K
+
+```sh
+ssh root@192.168.100.1
+```
+
+---
+
+## Part 2：找出原因並開啟 DHCP
+
+### Step 6. 檢查網路與 DHCP 設定
+
+```sh
+uci show network | grep -E "device|ports|proto|ipaddr"
+uci show dhcp.lan
+grep -h dhcp-range /var/etc/dnsmasq.conf*
+```
+
+發現：
+
+```
+dhcp.lan.dhcpv4='disabled'
+dhcp.lan.dhcpv6='disabled'
+dhcp.lan.ra='disabled'
+```
+
+且 dnsmasq 設定中沒有 `dhcp-range`，表示 LAN 的 DHCP 被關掉（常見於跑過「旁路由模式」設定）。
+
+### Step 7. 開啟 LAN 的 DHCPv4 / DHCPv6 / RA
+
+```sh
+uci set dhcp.lan.dhcpv4='server'
+uci set dhcp.lan.dhcpv6='server'
+uci set dhcp.lan.ra='server'
+uci changes dhcp            # 確認只改了這三項
+uci commit dhcp
+/etc/init.d/dnsmasq restart
+/etc/init.d/odhcpd restart
+```
+
+重啟時出現 `udhcpc: no lease, failing` 是 dnsmasq 在檢查 LAN 上有沒有其他 DHCP server，屬正常。
+
+### Step 8. 確認 DHCP 已生效（H69K 端）
+
+```sh
+grep -h dhcp-range /var/etc/dnsmasq.conf*
+```
+
+應看到：
+
+```
+dhcp-range=set:lan,192.168.100.100,192.168.100.249,255.255.255.0,12h
+```
+
+### Step 9. 筆電改回自動取得 IP 並驗證
+
+```sh
+nmcli con down h69k-debug
+nmcli con up "Wired connection 2"
+nmcli -f IP4.ADDRESS,IP4.GATEWAY,IP4.DNS device show enx6c1ff725d661
+```
+
+結果：拿到 `192.168.100.226/24`，閘道與 DNS 為 `192.168.100.1`。
+
+### Step 10. 刪除暫時 profile
+
+```sh
+nmcli con delete h69k-debug
+```
+
+---
+
+## 補充：首頁「地址分配錯誤」
+
+此訊息指的是 **WAN（eth0）拿不到 IP**。若維持主路由模式，將光貓接到 WAN 口：
+
+- 光貓為路由模式：WAN 維持 DHCP 即可
+- 光貓為橋接模式：WAN 改為 PPPoE，填入 ISP 帳號密碼
+
+手邊沒有上游時，可改成 Part 3 的純 LAN 模式。
+
+---
+
+## Part 3：改成純 LAN（ETH0/ETH1/ETH2 都發 IP）
+
+把 WAN 口 `eth0` 併入 `br-lan`，並刪除 WAN 介面。三個口都是 LAN、都會發 IP，但**沒有對外出口，無法上網**。
+
+> 筆電須接在 ETH1 或 ETH2 操作：WAN 口（ETH0）會被防火牆擋掉 ssh。
+
+### Step 11. 查看目前設定
+
+```sh
+ssh root@192.168.100.1
+uci show network.@device[0].ports    # 'eth1' 'eth2'
+uci show network.wan                 # device='eth0', proto='dhcp'
+uci show network.wan6                # device='eth0', proto='dhcpv6'
+```
+
+### Step 12. 備份設定檔
+
+```sh
+cp /etc/config/network /etc/config/network.bak-before-pure-lan
+cp /etc/config/dhcp    /etc/config/dhcp.bak-before-pure-lan
+```
+
+### Step 13. 把 eth0 加入 br-lan，刪除 WAN
+
+```sh
+uci add_list network.@device[0].ports='eth0'
+uci delete network.wan
+uci delete network.wan6
+uci delete dhcp.wan
+uci changes
+```
+
+`uci changes` 應只看到：
+
+```
+-dhcp.wan
+network.cfg030f15.ports+='eth0'
+-network.wan
+-network.wan6
+```
+
+### Step 14. 套用
+
+```sh
+uci commit network
+uci commit dhcp
+service network reload
+/etc/init.d/dnsmasq restart
+```
+
+ETH1 上的 ssh 不會斷線（`br-lan` 的 IP 不變）。
+
+### Step 15. 確認（H69K 端）
+
+```sh
+uci show network.@device[0].ports       # 'eth1' 'eth2' 'eth0'
+ls /sys/class/net/br-lan/brif/          # eth0  eth1  eth2
+ip -br addr show br-lan                 # 192.168.100.1/24
+grep -h dhcp-range /var/etc/dnsmasq.conf*
+```
+
+BusyBox 沒有 `bridge` 指令，用 `/sys/class/net/br-lan/brif/` 查看實際成員。
+
+### Step 16. 筆電改插 ETH0 驗證
+
+```sh
+# 筆電
+nmcli -f IP4.ADDRESS,IP4.GATEWAY device show enx6c1ff725d661
+ping -c2 192.168.100.1
+
+# H69K
+cat /sys/class/net/eth0/carrier          # 1
+logread | grep DHCPACK | tail -3
+```
+
+結果：筆電在 ETH0 上拿到 `192.168.100.226/24`，H69K 日誌有對應的 `DHCPACK(br-lan)`。
+
+### 改成純 LAN 後的網口對應
+
+| 機身印刷 | 介面 | 角色 |
+|---|---|---|
+| ETH0 | `eth0` | LAN（`br-lan`） |
+| ETH1 | `eth1` | LAN（`br-lan`） |
+| ETH2 | `eth2` | LAN（`br-lan`） |
+
+### 注意事項
+
+- 沒有 WAN，H69K 無法 NTP 對時，系統時間會不準（日誌時間不可信）。
+- 防火牆的 `wan` zone 保留未刪，目前沒有對應介面，不影響運作。
+
+### 還原成主路由模式
+
+```sh
+cp /etc/config/network.bak-before-pure-lan /etc/config/network
+cp /etc/config/dhcp.bak-before-pure-lan    /etc/config/dhcp
+service network reload
+/etc/init.d/dnsmasq restart
+```
+
+還原後 ETH0 恢復為 WAN，筆電需改接 ETH1 或 ETH2。
+
+---
+
+## Part 4：4G 模組 DW5821e（Foxconn T77W968）排查
+
+### 硬體
+
+- 擴充板 `HINLINK-X6K-LTE_V3`，M.2 Key-B（走 USB）
+- 模組：Dell DW5821e / Foxconn T77W968，Snapdragon X20 LTE，USB ID `413c:81d7`
+- 韌體：`T77W968.F1.0.0.5.2.VZ.013`（Verizon carrier config）
+- SIM：中華電信（MCC/MNC `46692`），無 PIN1 鎖
+
+模組有兩種 USB configuration：
+
+| config | 模式 | 驅動 |
+|---|---|---|
+| 1 | QMI | `qmi_wwan` |
+| 2 | MBIM（預設） | `cdc_mbim` |
+
+iStoreOS 25.12.6 已內建所需套件（`kmod-usb-net-cdc-mbim`、`kmod-usb-net-qmi-wwan`、`umbim`、`uqmi`、`qmi-utils`、`modemmanager`、`luci-proto-*`），不需另外安裝。套件管理為 `apk`，不是 `opkg`。
+
+### Step 17. 確認模組識別
+
+```sh
+lsusb | grep 413c
+cat /sys/bus/usb/devices/1-1/bConfigurationValue      # 2 = MBIM
+for i in /sys/bus/usb/devices/1-1/1-1:*; do
+  echo "$(basename $i) class=$(cat $i/bInterfaceClass) drv=$(basename $(readlink $i/driver 2>/dev/null) 2>/dev/null)"
+done
+ls -l /dev/cdc-wdm* /dev/ttyUSB*
+ip -br link show wwan0
+```
+
+問題現象：只有 `ttyUSB0-3`（`option` 驅動），**沒有 `/dev/cdc-wdm0`、`wwan0`**；ModemManager 回報 `No modems were found`；AT port 寫不進去。
+
+### Step 18. 找出原因：usbmode 規則把模組設成 config 0
+
+```sh
+dmesg | grep -iE "cdc_mbim|usbmode"
+grep -n -A5 '"413c:81d7"' /etc/usb-mode.json
+```
+
+dmesg：
+
+```
+cdc_mbim 1-1:2.0 wwan0: unregister 'cdc_mbim' ...
+usb 1-1: usbfs: interface 1 claimed by usbfs while 'usbmode' sets config #0
+（反覆出現）
+```
+
+`/etc/usb-mode.json`（由 `usb-modeswitch` 套件提供，每次 USB hotplug 經 `/etc/hotplug.d/usb/20-usb_mode` 套用）：
+
+```json
+"413c:81d7": {
+    "*": {
+        "msg": [  ],
+        "config": 0
+    }
+},
+```
+
+USB configuration 0 表示「未設定」，所有介面失效。`wwan0` 剛建立就被移除，模組卡在半掛狀態。
+
+### Step 19. 停用規則並重開
+
+```sh
+cp /etc/usb-mode.json /etc/usb-mode.json.bak
+sed -i '/"413c:81d7": {/,+5d' /etc/usb-mode.json
+grep -c '413c:81d7' /etc/usb-mode.json                     # 0
+wc -l /etc/usb-mode.json.bak /etc/usb-mode.json            # 少 6 行
+jsonfilter -i /etc/usb-mode.json -e '@.devices' >/dev/null && echo JSON OK
+sync; reboot
+```
+
+> 注意：`usb-modeswitch` 套件升級可能會覆蓋 `/etc/usb-mode.json`，需重新處理。
+
+重開後確認：
+
+```sh
+ls -l /dev/cdc-wdm0
+ip -br link show wwan0
+dmesg | grep -E "usbmode|cdc_mbim"      # 不再有 usbmode 訊息
+mmcli -L                                # 出現 DW5821e
+```
+
+結果：`/dev/cdc-wdm0`、`wwan0` 正常出現，ModemManager 接管（primary port `cdc-wdm0`，`ttyUSB0/1` 為 AT、`ttyUSB2` 為 GPS）。
+
+### Step 20. 查 SIM 與模組狀態
+
+ModemManager 已接管 `cdc-wdm0`，改用 `mmcli` 查詢，避免 `umbim` 與 ModemManager 同時操作造成衝突。
+
+```sh
+mmcli -m 0
+mmcli -i 0
+```
+
+- SIM 讀得到，IMSI `46692...`（中華電信）
+- `lock: sim-pin2`、`enabled locks: fixed-dialing`：PIN2 / FDN，不影響數據
+- `state: disabled`、`power state: low`
+
+### Step 21. 開啟無線電失敗
+
+```sh
+mmcli -m 0 -e
+# error: couldn't enable the modem: ... Invalid transition
+```
+
+開啟 debug log 查原因：
+
+```sh
+mmcli -G debug
+mmcli -m 0 -e
+logread | grep ModemManager | grep -iE "radio|fcc|OperationNotAllowed|HwRadioState|SwRadioState"
+mmcli -G info
+```
+
+關鍵訊息：
+
+```
+HwRadioState = 'on'                         # 不是 W_DISABLE# 硬體飛航
+SwRadioState = 'off'
+RadioState = 'on' (set) -> status error = 'OperationNotAllowed'
+attempting FCC unlock...
+Cannot run fcc unlock operation from .../fcc-unlock.d/413c:81d7: file doesn't exist
+```
+
+ModemManager 沒有 `413c:81d7` 的 FCC unlock 腳本（`/usr/share/ModemManager/fcc-unlock.available.d/` 只有其他型號）。
+
+### Step 22. 嘗試 Foxconn FCC unlock（v1）
+
+參考內建 Foxconn 腳本 `105b` 的 v1 方法：
+
+```sh
+qmicli --device-open-proxy --device=/dev/cdc-wdm0 --dms-foxconn-set-fcc-authentication=0
+# Successfully run Foxconn FCC authentication
+mmcli -m 0 -e
+# 仍然 Invalid transition
+```
+
+解鎖指令成功，但無線電仍無法開啟，表示另有原因。
+
+### Step 23. 找到真正原因：模組卡在 Factory Test Mode
+
+```sh
+qmicli -p -d /dev/cdc-wdm0 --dms-get-operating-mode
+#   Mode: 'factory-test'
+#   HW restricted: 'no'
+```
+
+AT port（`ttyUSB1`）確認：
+
+```
+AT+CMEE=2   -> OK
+AT+CFUN?    -> +CFUN: 5          (FTM)
+AT+CFUN=1   -> +CME ERROR: phone failure
+```
+
+BusyBox 沒有 `timeout`，AT 測試用 `gcom` 腳本並以 `& sleep; kill` 控制逾時。
+
+### Step 24. 嘗試切換工作模式
+
+```sh
+qmicli -p -d /dev/cdc-wdm0 --dms-set-operating-mode=online    # DeviceNotReady
+qmicli -p -d /dev/cdc-wdm0 --dms-set-operating-mode=offline   # 成功
+qmicli -p -d /dev/cdc-wdm0 --dms-set-operating-mode=reset     # 成功，模組重新列舉
+qmicli -p -d /dev/cdc-wdm0 --dms-get-operating-mode           # 又是 factory-test
+```
+
+| 切換 | 結果 | 說明 |
+|---|---|---|
+| FTM → online | 拒絕（`DeviceNotReady`） | FTM 下不允許直接上線 |
+| FTM → offline | 成功 | |
+| offline → reset | 成功 | 模組重開 |
+| 重開後 | 回到 FTM | 開機時讀取 NV 中的 FTM 旗標 |
+
+工作模式只影響當次開機；FTM 旗標寫在模組 NV（一般為 NV item 453），開機時重新套用，因此切換無效。以上操作均未寫入 NV，模組狀態與操作前相同。
+
+### 結論與後續選項
+
+4G 無法使用的根本原因：**DW5821e 的 NV 中設定了 Factory Test Mode**（常見於拆機 / 翻新模組），與 SIM、擴充板、iStoreOS 無關。
+
+需清除 FTM 旗標才能使用，以下皆會**永久修改模組**，需在 Windows 上進行並先備份 NV：
+
+1. QPST / QXDM 將 NV 453 設為 0
+2. 刷完整 Dell / Foxconn 韌體（可同時換成通用版，取代 Verizon 版）
+3. 更換模組
+
+不建議在 H69K 上用 AT / QMI 直接寫 NV：無法先完整備份，寫錯可能導致模組無法開機或遺失 IMEI。
+
+若模組恢復正常，另需處理：
+
+- FCC unlock：每次開機需執行 Step 22 的指令，可做成 `/etc/ModemManager/fcc-unlock.d/413c:81d7` 腳本
+- 建立 4G WAN 介面（ModemManager / MBIM 撥號，中華電信 APN `internet`）
+- H69K 目前為純 LAN 模式，屆時 4G 介面需加入防火牆 `wan` zone
+
+---
+
+## Part 5：讓 DW5821e 脫離 Factory Test Mode（已成功）
+
+Part 4 的結論「需在 Windows 上處理」已被推翻：**在 H69K 上直接透過 DIAG 埠改 NV 即可**，關鍵是 **NV 2497**，不是 NV 453。
+
+### 背景
+
+- Windows 的 QPST 改 NV 走的是 Qualcomm DIAG 協定；Windows 需要驅動只是為了讓 DIAG 介面出現成 COM 埠。H69K 的 `option` 驅動已把它變成 `/dev/ttyUSB3`，可直接操作。
+- DIAG 封包格式：`payload + CRC-16/X.25（little-endian）`，`0x7E`/`0x7D` 以 `0x7D` 跳脫（XOR `0x20`），結尾 `0x7E`。
+- NV 讀寫封包：`cmd(1) | item:u16 LE | data[128] | status:u16`，讀 `0x26`、寫 `0x27`。
+
+腳本放在 `scripts/`（筆電），執行時複製到 H69K 的 `/tmp`：
+
+| 檔案 | 用途 |
+|---|---|
+| `scripts/diag_nv_read.py` | 唯讀讀取 NV（`0x26`），先送版本查詢確認是 DIAG 埠 |
+| `scripts/diag_nv_write.py` | 寫入單一 NV 的第一個 byte（`0x27`），寫前寫後都讀回 |
+| `scripts/diag_cmd.py` | 送任意 DIAG 封包（hex）並印出回應 |
+
+### Step 25. 在 H69K 安裝 python3（暫時借筆電上網）
+
+H69K 為純 LAN，無法上網。筆電（接在 H69K LAN）把 Wi-Fi 分享給它：
+
+```sh
+# 筆電（需 sudo）
+sudo sh -c 'iptables -t nat -A POSTROUTING -s 192.168.100.0/24 -o wlp0s20f3 -j MASQUERADE &&
+  iptables -I FORWARD 1 -i enx6c1ff725d661 -o wlp0s20f3 -j ACCEPT &&
+  iptables -I FORWARD 2 -i wlp0s20f3 -o enx6c1ff725d661 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT'
+
+# H69K（皆為 runtime 設定，重開即消失）
+ip route add default via 192.168.100.226 dev br-lan
+echo "nameserver 8.8.8.8" > /tmp/resolv.conf.d/resolv.conf.auto
+ntpd -q -n -p pool.ntp.org          # 系統時間不準會導致 https 驗證失敗
+apk update
+apk add python3 python3-pyserial
+```
+
+裝完撤除：
+
+```sh
+# H69K
+ip route del default via 192.168.100.226 dev br-lan
+: > /tmp/resolv.conf.d/resolv.conf.auto
+
+# 筆電：把上面三條 iptables 的 -A / -I 改成 -D
+```
+
+### Step 26. 確認 DIAG 埠
+
+```sh
+for t in /sys/class/tty/ttyUSB*; do echo "$(basename $t) -> $(basename $(readlink -f $t/device/..))"; done
+# ttyUSB3 -> 1-1:2.5   (ModemManager Dell 規則：if05 = QCDM/DIAG)
+```
+
+> pyserial 開埠時會設定 DTR，DIAG 埠會回 `Broken pipe`；腳本改用 `os.open` + `termios` 原始讀寫。
+
+### Step 27. 唯讀檢查 NV 與校正資料
+
+```sh
+cd /tmp
+python3 diag_nv_read.py /dev/ttyUSB3 453 2497 569 571 572
+python3 diag_cmd.py /dev/ttyUSB3 "4b 0f 00 00"        # CM state，第 2 個 u32 = oper_mode（1=FTM, 5=online）
+```
+
+修改前的值：
+
+| NV | 名稱 | 值 | 說明 |
+|---|---|---|---|
+| 453 | `NV_FTM_MODE_I` | `01` | FTM 旗標 |
+| 2497 | `NV_FACTORY_DATA_1_I` | `4c` + 127 × `00` | 社群文件稱為 Foxconn QTUNER 開關 |
+| 569 | `NV_RF_CAL_VER_I` | `41 14 13 06 13` | 校正資料存在 |
+| 572 | `NV_RF_NV_LOADED_DATE_I` | `20180104` | 2018-01-04 載入過校正 |
+
+EFS 射頻校正檔 `/nv/item_files/rfnv/00028874` 存在（1272 bytes），表示不是空白模組。
+
+### Step 28. 無效的嘗試（記錄用）
+
+| 嘗試 | 結果 |
+|---|---|
+| `qmicli --dms-set-operating-mode=online` | `DeviceNotReady` |
+| offline → reset | 重開後仍為 FTM |
+| NV 453 寫 0 → reset | 重開後 NV 453 被改回 1 |
+| NV 453 寫 0 → 不重開直接 online | `DeviceNotReady` |
+| DIAG `DIAG_CONTROL_F`（`29 04 00`，mode 4 = online） | 有回應但 `oper_mode` 仍為 1 |
+
+`DeviceNotReady` 實際代表 **RF 初始化未就緒**（Qualcomm CM 的 `CM_PH_CMD_ERR_RF_NOT_READY`），不是「因為在 FTM」。RF 初始化失敗時韌體會把模組留在 FTM，所以單改 NV 453 無效。
+
+### Step 29. 寫 NV 2497 = 0x01（關鍵步驟）
+
+依 DW5821e 社群文件（等同 AT 指令 `at^nv=2497,1,"01"` + `AT+RESET`）：
+
+```sh
+cd /tmp
+python3 diag_nv_write.py /dev/ttyUSB3 2497 1
+# before: NV 2497 status=0 DONE (ok) value=76
+# write:  NV 2497 <- 1, status=0 DONE (ok)
+# after:  NV 2497 status=0 DONE (ok) value=1
+```
+
+還原方式（若需要）：`python3 diag_nv_write.py /dev/ttyUSB3 2497 76`（原值 `0x4C`，其餘 byte 為 0）。
+
+### Step 30. 重開模組並確認
+
+```sh
+qmicli -p -d /dev/cdc-wdm0 --dms-set-operating-mode=offline
+qmicli -p -d /dev/cdc-wdm0 --dms-set-operating-mode=reset
+# 等模組重新列舉（dmesg: usb 1-1: new high-speed USB device）
+
+qmicli -p -d /dev/cdc-wdm0 --dms-get-operating-mode       # Mode: 'online'
+python3 /tmp/diag_cmd.py /dev/ttyUSB3 "4b 0f 00 00"         # oper_mode = 05
+python3 /tmp/diag_nv_read.py /dev/ttyUSB3 453 2497          # 453 = 0（已保留）, 2497 = 1
+```
+
+結果：
+
+| 項目 | 之前 | 之後 |
+|---|---|---|
+| 工作模式 | factory-test | **online** |
+| `oper_mode` | 1 | **5** |
+| NV 453 | 重開後回到 1 | **0（保留）** |
+| ModemManager power state | low | **on** |
+
+### Step 31. 開啟模組
+
+```sh
+M=$(mmcli -L | grep -o "Modem/[0-9]*" | cut -d/ -f2)
+mmcli -m $M -e          # successfully enabled the modem
+mmcli -m $M
+```
+
+模組已可 enable（state: enabled），不再需要 FCC unlock 即可開啟無線電。
+
+### 參考來源
+
+- DW5821e 社群文件（NV 2497）：https://github.com/1alessandro1/DW5821e-T77W968-documentation/blob/a1088ec1ca26054a3057885699edafd3447ea062/README.md#L66
+- MikroTik 論壇同韌體案例：https://forum.mikrotik.com/t/dell-dw5821e-foxconn-t77w968-lte-4g-isnt-working/270126
+- NV 編號：https://github.com/openpst/libopenpst/blob/8e803580df764851177d9958ba48d9883c0fb763/include/qualcomm/dm_nv.h
+- DIAG 封包定義（libqcdm）：https://gitlab.freedesktop.org/mobile-broadband/ModemManager/-/blob/main/libqcdm/src/dm-commands.h
+- Qualcomm CM RF-not-ready 檢查（MSM8909 原始碼鏡像）：https://github.com/ele7enxxh/msm8909w-law-2-0_amss_standard_oem/blob/ca41861635caf943f2e214a0654c8f22122679aa/modem_proc/mmcp/mmode/cm/src/cmph.c#L12695-12719
+
+### Step 32. 開啟後的射頻狀態（尚未註冊）
+
+```sh
+qmicli -p -d /dev/cdc-wdm0 --nas-get-signal-info
+qmicli -p -d /dev/cdc-wdm0 --nas-get-serving-system
+qmicli -p -d /dev/cdc-wdm0 --nas-get-rf-band-info
+```
+
+- 射頻已正常收訊：LTE B3（EARFCN 1275），RSSI -42 dBm、RSRP -75 dBm、RSRQ -14 dB、SNR 7.2 dB
+- 註冊狀態 `not-registered-searching`，PS `detached`；目前看到的 PLMN 為 `466-97`（台灣大哥大），SIM 為 `466-92`（中華電信）
+- 已解決：見 Step 33
+
+### Step 33. 電信設定 Verizon → GCF，成功註冊中華電信
+
+原因：ModemManager 的 `mm-foxconn-t77w968-carrier-mapping.conf` 沒有 `46692`，應 fallback 到 `generic=GCF`，但每次初始化都失敗（`logread`：`couldn't setup carrier config: No such file or directory`），所以一直停在 Verizon，只 camp 在 466-97 / 466-01 的 limited service。
+
+手動切換（GCF 的 ID 取自 `--pdc-list-configs=software`）：
+
+```sh
+qmicli -p -d /dev/cdc-wdm0 --pdc-list-configs=software
+qmicli -p -d /dev/cdc-wdm0 --pdc-activate-config=software,7E6C43BB0811263F63DB632F4BEC5FEF426935D2
+# Successfully requested config activation
+# error: operation failed: endpoint hangup / Segmentation fault  <- 模組自行重開，屬正常
+```
+
+切回 Verizon：`--pdc-activate-config=software,64A32D5FC658FEDD238AA93AE3A78CA6A805DDB6`
+
+重開後：
+
+```sh
+M=$(mmcli -L | grep -o "Modem/[0-9]*" | cut -d/ -f2)
+mmcli -m $M | grep -E "firmware revision|carrier config"   # T77W968.F1.0.0.5.2.GC.013 / GCF
+qmicli -p -d /dev/cdc-wdm0 --dms-get-operating-mode          # online（NV 2497 / 453 修改有保留）
+mmcli -m $M -e
+mmcli -m $M
+```
+
+結果：
+
+```
+state: registered
+access tech: lte
+signal quality: 48%
+operator id: 46692
+operator name: Chunghwa Telecom
+registration: home
+packet service state: attached
+```
+
+下一步：見 Part 6。
+
+---
+
+## Part 6：建立 4G WAN（ModemManager）
+
+### Step 34. 備份設定檔
+
+```sh
+cp /etc/config/network  /etc/config/network.bak-before-wwan
+cp /etc/config/firewall /etc/config/firewall.bak-before-wwan
+```
+
+### Step 35. 新增 wwan 介面並加入防火牆 wan zone
+
+取得模組的 sysfs 路徑（`proto 'modemmanager'` 的 `device` 必填）：
+
+```sh
+M=$(mmcli -L | grep -o "Modem/[0-9]*" | cut -d/ -f2)
+mmcli -m $M | grep physdev
+# /sys/devices/platform/fd000000.usb/xhci-hcd.8.auto/usb1/1-1
+```
+
+防火牆的 `wan` zone 在改純 LAN 時保留了（`input REJECT`、`forward DROP`、`masq 1`），直接把 `wwan` 加進去：
+
+```sh
+uci set network.wwan=interface
+uci set network.wwan.proto='modemmanager'
+uci set network.wwan.device='/sys/devices/platform/fd000000.usb/xhci-hcd.8.auto/usb1/1-1'
+uci set network.wwan.apn='internet'
+uci set network.wwan.iptype='ipv4'
+uci add_list firewall.@zone[1].network='wwan'
+uci changes
+```
+
+`uci changes` 應只看到：
+
+```
+firewall.cfg03dc81.network+='wwan'
+network.wwan='interface'
+network.wwan.proto='modemmanager'
+network.wwan.device='/sys/devices/platform/fd000000.usb/xhci-hcd.8.auto/usb1/1-1'
+network.wwan.apn='internet'
+network.wwan.iptype='ipv4'
+```
+
+- 中華電信 APN：`internet`（中華電信官網 ZyXEL LTE3316 手冊第 8 頁）
+- `iptype` 先用 `ipv4`；中華電信此 APN 是否支援 `ipv4v6` 未驗證
+- 模組換 USB 埠時 sysfs 路徑會變，需更新 `device`
+
+### Step 36. 套用並確認
+
+```sh
+uci commit network
+uci commit firewall
+service network reload
+service firewall reload
+ifstatus wwan
+ip route | grep default
+```
+
+結果：
+
+| 項目 | 值 |
+|---|---|
+| `up` | `true` |
+| `l3_device` | `wwan0` |
+| IP | `10.196.131.78` |
+| gateway | `10.196.131.77` |
+| DNS | `168.95.1.1`、`168.95.192.1`（中華電信） |
+| 預設路由 | `default via 10.196.131.77 dev wwan0` |
+
+連線測試：
+
+```sh
+# H69K
+ping -c3 8.8.8.8                     # 0% loss, avg ~39 ms
+nslookup www.google.com              # 正常解析
+
+# 筆電（強制走接 H69K 的網卡）
+ping -I enx6c1ff725d661 -c3 8.8.8.8  # 0% loss, avg ~45 ms
+curl --interface enx6c1ff725d661 -o /dev/null -w '%{http_code}\n' http://example.com/   # 200
+```
+
+H69K 本身與 LAN 端裝置都能透過 4G 上網。
+
+### 還原（移除 4G WAN）
+
+```sh
+cp /etc/config/network.bak-before-wwan  /etc/config/network
+cp /etc/config/firewall.bak-before-wwan /etc/config/firewall
+service network reload
+service firewall reload
+```
+
+### Step 37. H69K 重開機後驗證
+
+```sh
+sync; reboot
+# 開機後
+M=$(mmcli -L | grep -o "Modem/[0-9]*" | cut -d/ -f2)
+mmcli -m $M | grep -E "firmware revision|carrier config:|state:|registration|operator name"
+qmicli -p -d /dev/cdc-wdm0 --dms-get-operating-mode
+ifstatus wwan | grep -E '"up"|"address"'
+ping -c2 8.8.8.8
+dmesg | grep -c usbmode            # 0
+```
+
+| 項目 | 重開後 |
+|---|---|
+| 韌體 / 電信設定 | `T77W968.F1.0.0.5.2.GC.013` / `GCF`（保留） |
+| 工作模式 | `online`（NV 2497 / 453 保留） |
+| 模組狀態 | `connected`，中華電信，`registration: home` |
+| wwan | `up`，IP 由電信重新配發（例：`10.229.73.58`） |
+| usbmode | 不再干擾模組 |
+| 系統時間 | 經 4G 自動 NTP 對時，正確 |
+
+開機約 1 分鐘內 4G 就自動連上，H69K 本身可上網。LAN 端裝置在開機初期曾 ping 不通，約 1 分鐘後恢復正常（推測為防火牆載入時序，未深究）。
+
+注意：重開後筆電從 H69K 拿到的預設路由 metric 為 100，低於 Wi-Fi 的 600，**筆電的預設上網會改走 H69K 的 4G**，會消耗行動數據。
+
+---
+
+## Part 7：4G 速度排查（載波聚合）
+
+現象：同一張中華電信 4G SIM，Pixel 10 測速 263 Mbps，筆電經 H69K 只有 80 Mbps。
+
+### Step 38. 確認瓶頸在 4G 這段
+
+```sh
+# H69K 直接下載 50 MB
+curl -s -o /dev/null -w '%{speed_download} B/s\n' 'https://speed.cloudflare.com/__down?bytes=50000000'
+# 8968339 B/s ≈ 72 Mbps
+```
+
+H69K 本身就只有約 72 Mbps，與筆電經 NAT 的 80 Mbps 相當，NAT / 筆電不是瓶頸。模組走 USB 2.0（480 Mbps），也不是目前的瓶頸。
+
+### Step 39. 用 AT 指令查載波聚合（ModemManager debug 模式）
+
+ModemManager 一直開著 `ttyUSB0/1` 並讀取，直接開 AT 埠會被搶走回應（腳本卡在 `read`）。改讓 ModemManager 以 debug 模式執行，用 `mmcli --command` 代送：
+
+```sh
+cp /etc/init.d/modemmanager /tmp/modemmanager.init.bak
+sed -i 's/^LOG_LEVEL="INFO"/LOG_LEVEL="DEBUG"/' /etc/init.d/modemmanager
+/etc/init.d/modemmanager restart          # 4G 斷線約 1 分鐘後自動重連
+
+M=$(mmcli -L | grep -o "Modem/[0-9]*" | cut -d/ -f2)
+mmcli -m $M --command='AT^CA_INFO?'
+mmcli -m $M --command='AT^DEBUG?'
+```
+
+還原為一般模式：
+
+```sh
+cp /tmp/modemmanager.init.bak /etc/init.d/modemmanager   # 或把 LOG_LEVEL 改回 "INFO"
+/etc/init.d/modemmanager restart
+```
+
+結果（無流量 / 下載中相同）：
+
+```
+PCC info: Band is LTE_B8, Band_width is 10.0 MHz
+SCC1 info: Band is LTE_B3, Band_width is 10.0 MHz
+```
+
+| 項目 | 值 |
+|---|---|
+| PCell | B8，10 MHz，EARFCN 3750 |
+| SCell | B3，10 MHz，EARFCN 1400，RSRP -72.5，SNR 11–12 dB |
+| 總頻寬 | 20 MHz |
+| `rx_diversity` | `3 (-74.2, -81.3, -256, -256)`：B8 只用 2 路接收 |
+| RI | 1（單一資料流） |
+| CQI | 閒置 13，下載中 3 |
+
+判讀：
+
+- 只聚合 B8 10 MHz + B3 10 MHz，總頻寬小，且 RI = 1，理論速度約 70–80 Mbps，與實測吻合
+- B8 只用 2 路接收屬正常（經銷商資料：DW5821e 的 B8 為 2x2，非官方）
+- T77W968 原廠 CA 組合中，含 B8 的都至少 3CA（如 1-3-8、3-7-8），沒有 B8 的 2CA 組合（cacombos.com）
+- 改善方向：讓 B3 / B7 當 PCell、提升 RI（天線擺放）
+
+### Step 40. 鎖定 LTE 頻段為 B1 / B3 / B7（不讓 B8 當 PCell）
+
+先記錄原值（`AT^SLBAND?` 與 `AT^BAND_PREF_EXT?` 結果相同）：
+
+```
+WCDMA,Enable Bands :1,2,4,5,6,8,9,19,
+LTE,Enable Bands :1,2,3,4,5,7,8,12,13,14,17,18,19,20,25,26,28,29,30,32,38,39,40,41,42,43,46,66,
+```
+
+`mmcli -m $M` 沒有列出 supported/current bands，因此不用 `mmcli --set-current-bands`；改用 Foxconn AT 指令（OpenWrt modemband 套件對 `413c81d7` 使用同一指令）：
+
+```sh
+mmcli -m $M --command='AT^SLBAND=LTE,2,1,3,7'   # 2 = 只啟用列出的頻段
+mmcli -m $M --command='AT^SLBAND?'              # LTE,Enable Bands :1,3,7,
+mmcli -m $M --command='AT+RESET'                # 重開模組後生效；4G 約 1 分鐘自動重連
+```
+
+還原：
+
+```sh
+mmcli -m $M --command='AT^SLBAND=LTE,2,1,2,3,4,5,7,8,12,13,14,17,18,19,20,25,26,28,29,30,32,38,39,40,41,42,43,46,66'
+mmcli -m $M --command='AT+RESET'
+```
+
+結果（下載中）：
+
+| 項目 | 鎖頻前 | 鎖頻後 |
+|---|---|---|
+| PCell | B8 10 MHz | **B3 20 MHz**（EARFCN 1750） |
+| SCell | B3 10 MHz | B3 10 MHz（EARFCN 1400） |
+| 總頻寬 | 20 MHz | **30 MHz** |
+| RI | 1 | **2** |
+| CQI（下載中） | 3 | **11** |
+| `rx_diversity` | 2 路 | 2 路（第 3、4 路仍為 -256） |
+| H69K 下載 50 MB | 72 Mbps | **96 Mbps** |
+
+注意：
+
+- 拿掉 B8 後室內收訊可能變差；若無法註冊需還原
+- 鎖頻設定重開後是否保留未驗證
+- B3 仍只用 2 路接收（第 3、4 路為 -256），4x4 未啟用，原因未查（可能與模組 RFNV 的 2 天線 / 4 天線 CA 組合有關，未驗證）
+- ModemManager 目前為 debug 模式（見 Step 39 還原方式）
+
+### Step 41. 確認哪幾根天線在使用（逐根拔除測試）
+
+監看（每 3 秒讀一次 `rx_diversity`）：
+
+```sh
+while true; do
+  echo "$(date +%T) $(mmcli -m $M --command='AT^DEBUG?' | grep -oE 'rx_diversity: [0-9]+ \([^)]*\)|RI: [0-9]+' | tr '\n' ' ')"
+  sleep 3
+done
+```
+
+外接天線自行編號 1–4，一次拔一根約 15 秒再裝回：
+
+| 外接天線 | 拔除時變化 | 對應 |
+|---|---|---|
+| 天線 1 | chain 1：-84 → **-122 ~ -128 dBm** | chain 1 |
+| 天線 2 | 無明顯變化 | 未使用 |
+| 天線 3 | 無明顯變化 | 未使用 |
+| 天線 4 | chain 0：-78 → **-124 dBm**，RI 降為 1 | chain 0（主天線） |
+
+結論：4 根天線接線正常，但模組只啟用 2 路接收（`rx_diversity: 3` = bitmask `0011`；4 路全開時為 `15`，見 MikroTik 論壇的輸出範例）。天線 2、3 目前沒有作用，調整天線位置時以天線 1、4 為主。模組上 Main/Aux1/Aux2/Aux3 的對應需拆殼確認。
+
+### Step 42. 讀出模組的 RFNV CA 組合檔（唯讀）
+
+```sh
+# H69K
+python3 /tmp/diag_efs_read.py /dev/ttyUSB3 /nv/item_files/rfnv/00028874 /tmp/00028874.bin
+md5sum /tmp/00028874.bin     # 4ca87cb396836bad6633660607017fb7
+```
+
+EFS 讀檔：OPEN `4B 13 02 00` + oflag(0) + mode(0) + path\0；READ `4B 13 04 00` + fd + nbytes + offset；CLOSE `4B 13 03 00` + fd（edl 的 `efs_read` 誤用 cmd 5，需用 4）。
+
+| 檔案 | 大小 | MD5 |
+|---|---|---|
+| 模組上的 `00028874` | 1272 | `4ca87cb396836bad6633660607017fb7` |
+| 社群 `00028874-dw5821e-originale`（原廠） | 1272 | 相同 |
+| 社群 `00028874_4ant` | 2598 | 不同 |
+
+來源：https://github.com/1alessandro1/Combo-00028874-DW5821e
+
+備份：`backup/00028874-stock-from-modem.bin`（筆電）。
+
+模組使用原廠 CA 組合檔；依社群 repo 的命名推測原廠檔為 2 天線版本（未驗證），與只啟用 2 路接收一致。換成 4 天線版需寫入 EFS（社群做法並刪除 `/policyman/carrier_policy.xml`），風險較高，尚未進行。
+
+### Step 43. 讀出 `/fx/` 原廠備用組合檔與 carrier policy（唯讀）
+
+```sh
+cd /tmp
+for f in /fx/00028874_2ant /fx/00028874_4ant /policyman/carrier_policy.xml; do
+  python3 diag_efs_read.py /dev/ttyUSB3 $f /tmp/$(basename $f)
+done
+md5sum /tmp/00028874.bin /tmp/00028874_2ant /tmp/00028874_4ant /tmp/carrier_policy.xml
+```
+
+| 檔案 | 大小 | MD5 | 說明 |
+|---|---|---|---|
+| `/nv/item_files/rfnv/00028874`（使用中） | 1272 | `4ca87cb3…` | |
+| `/fx/00028874_2ant` | 1272 | `4ca87cb3…` | **與使用中相同** → 目前是 2 天線版 |
+| `/fx/00028874_4ant` | 2598 | `5ddacfb9…` | 與社群 repo 的 `00028874_4ant` 相同 |
+| `/policyman/carrier_policy.xml` | 44245 | `04da867e…` | 含多組 `ca_band_combos` |
+
+筆電備份：`backup/fx-00028874_2ant`、`backup/fx-00028874_4ant`、`backup/policyman-carrier_policy.xml`、`backup/00028874-stock-from-modem.bin`。
+
+換成 4 天線版的方法：把 `/fx/00028874_4ant` 的內容寫到 `/nv/item_files/rfnv/00028874`，再 `AT+RESET`（尚未進行）。

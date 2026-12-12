@@ -981,3 +981,21 @@ mmcli -m $M --command='AT+RESET'
 | H69K 下載 50 MB | **71 Mbps** |
 
 結論：開放 B8 時，網路又把 B8 設為 PCell，速度變差。已改回 `AT^SLBAND=LTE,2,1,3,7` 並 `AT+RESET`，重新連上後是 B3 20 MHz + B3 10 MHz。
+
+### Step 46. 4 天線版：測試只開 B1、B7
+
+測試 B：`AT^SLBAND=LTE,2,1,7`，再 `AT+RESET`。重開後可以註冊中華電信。
+
+| 項目 | 結果 |
+|---|---|
+| PCell / SCell | B7 10 MHz（EARFCN 3400），沒有 SCell；沒有出現 B1 |
+| `rx_diversity` | **15 (-93.1, -87.9, -89.9, -93.3 dBm)**，4 路都有實際數值 |
+| RSRP / SNR | -87.9 dBm / 6 dB |
+| RI / CQI | 2 / 11 |
+| H69K 下載 50 MB | **33 Mbps** |
+
+結論：
+
+- 4 天線組合表確實讓 4 路接收都動起來，天線 2、3 也有接收到訊號。B3 時 chain 2、3 大多為 -256，原因未查。
+- 這個位置的 B7 只有 10 MHz、訊號較弱，也沒有和 B1 聚合，比 B3+B3 慢很多。
+- 已改回 `AT^SLBAND=LTE,2,1,3,7` 並 `AT+RESET`，重新連上後是 B3 20 MHz + B3 10 MHz。

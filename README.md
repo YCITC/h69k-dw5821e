@@ -77,6 +77,7 @@ python3 scripts/diag_efs_read.py /dev/ttyUSB3 /policyman/carrier_policy.xml carr
 | 4 根天線只用到 2 根 | 逐根拔天線測試，確認只有 chain 0、1 有作用，原因是模組用的是 2 天線組合表 | Step 41–43 |
 | 換成 4 天線組合表 | 把 `/fx/00028874_4ant` 寫到 `/nv/item_files/rfnv/00028874`，`rx_diversity` 由 3 變成 15，速度約 114 Mbps（chain 2、3 大多仍為 -256） | Step 44 |
 | 解除鎖頻（含 B8） | PCell 又回到 B8，速度約 71 Mbps，已改回鎖定 B1/B3/B7 | Step 45 |
+| 只開 B1、B7 | 只有 B7 10 MHz 單載波，4 路接收都有數值，但速度約 33 Mbps，已改回鎖定 B1/B3/B7 | Step 46 |
 
 ## 參考資料
 

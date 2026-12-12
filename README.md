@@ -34,6 +34,8 @@
 | `diag_nv_write.py` | 用 DIAG `NV_WRITE_F`（0x27）寫入 NV item 的第一個 byte，寫前寫後各讀一次 | **是** |
 | `diag_cmd.py` | 送出一個原始的 DIAG 封包（hex），印出回應 | 看送什麼封包 |
 | `diag_efs_read.py` | 透過 EFS2 subsystem（0x13）的 OPEN、READ（cmd 4）、CLOSE，從 EFS 複製一個檔案出來 | 否 |
+| `diag_efs_stat.py` | 用 EFS2 STAT（cmd 15）查詢 EFS 檔案的權限、大小、時間戳 | 否 |
+| `diag_efs_write.py` | 用 EFS2 OPEN（`0o1101`）、WRITE（cmd 5，每次 1024 bytes）、CLOSE，把本機檔案寫成 EFS 檔案 | **是** |
 | `at_query.py` | 用 raw tty 送 AT 指令。ModemManager 佔用 AT 埠時會讀不到回應，這種情況請改用 `mmcli --command`（MM 要開 debug 模式） | 看送什麼指令 |
 
 封包格式的參考來源：
@@ -73,6 +75,8 @@ python3 scripts/diag_efs_read.py /dev/ttyUSB3 /policyman/carrier_policy.xml carr
 | 無法註冊中華電信 | 用 PDC 把 carrier config 從 Verizon 切成 GCF | Part 5 Step 33 |
 | 速度 72 Mbps | PCell 是 B8 10 MHz、RI 1。用 `AT^SLBAND=LTE,2,1,3,7` 鎖頻後，PCell 變成 B3 20 MHz、RI 2，速度約 96 Mbps | Part 7 Step 38–40 |
 | 4 根天線只用到 2 根 | 逐根拔天線測試，確認只有 chain 0、1 有作用，原因是模組用的是 2 天線組合表 | Step 41–43 |
+| 換成 4 天線組合表 | 把 `/fx/00028874_4ant` 寫到 `/nv/item_files/rfnv/00028874`，`rx_diversity` 由 3 變成 15，速度約 114 Mbps（chain 2、3 大多仍為 -256） | Step 44 |
+| 解除鎖頻（含 B8） | PCell 又回到 B8，速度約 71 Mbps，已改回鎖定 B1/B3/B7 | Step 45 |
 
 ## 參考資料
 

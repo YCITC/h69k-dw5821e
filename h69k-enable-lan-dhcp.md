@@ -925,3 +925,59 @@ md5sum /tmp/00028874.bin /tmp/00028874_2ant /tmp/00028874_4ant /tmp/carrier_poli
 筆電備份：`backup/fx-00028874_2ant`、`backup/fx-00028874_4ant`、`backup/policyman-carrier_policy.xml`、`backup/00028874-stock-from-modem.bin`。
 
 換成 4 天線版的方法：把 `/fx/00028874_4ant` 的內容寫到 `/nv/item_files/rfnv/00028874`，再 `AT+RESET`（尚未進行）。
+
+### Step 44. 把 CA 組合檔換成 Foxconn 原廠 4 天線版
+
+先查原檔的權限（唯讀，`scripts/diag_efs_stat.py`），四個檔案都是 `mode=100777`，`mtime=315964800`（1980-01-06，出廠後沒有改過）。
+
+```sh
+cd /tmp
+python3 diag_efs_stat.py /dev/ttyUSB3 /nv/item_files/rfnv/00028874
+# 寫入（scripts/diag_efs_write.py：OPEN 0o1101、WRITE 每次 1024 bytes、CLOSE）
+python3 diag_efs_write.py /dev/ttyUSB3 /nv/item_files/rfnv/00028874 /tmp/00028874_4ant 100777
+# 讀回驗證
+python3 diag_efs_read.py /dev/ttyUSB3 /nv/item_files/rfnv/00028874 /tmp/check.bin
+md5sum /tmp/check.bin     # 5ddacfb9ec21a604e67fd16e826f1603
+mmcli -m $M --command='AT+RESET'
+```
+
+`/tmp/00028874_4ant` 是 Step 43 從模組 `/fx/00028874_4ant` 讀出來的檔案。模組重開約 30 秒後，4G 就重新連上，工作模式是 online。`carrier_policy.xml` 沒有刪。
+
+結果（下載中，頻段仍鎖定 B1/B3/B7）：
+
+| 項目 | 2 天線版（Step 40） | 4 天線版 |
+|---|---|---|
+| `rx_diversity` bitmask | 3 | **15** |
+| chain 2、3 | 一直是 -256 | 大多是 -256，偶爾出現數值（例如 -75.3、-88.7 dBm） |
+| PCell / SCell | B3 20 MHz / B3 10 MHz | B3 10 MHz / B3 20 MHz（兩個載波對調，由網路決定） |
+| RI | 2 | 1–2 |
+| H69K 下載 50 MB | 96 Mbps | **114 Mbps** |
+
+注意：
+
+- 4 路接收已經啟用，但 chain 2、3 大部分時間仍是 -256，原因未查。可能和 4 天線版的組合表只有 `1A4-3A4`、`3A4-7A4` 這類 B1/B7+B3 的組合，沒有 B3 頻段內的組合有關（未驗證）。
+- 拔天線測試時的天線 2、3，對應的應該就是 chain 2、3（未驗證）。
+
+還原成 2 天線版：
+
+```sh
+python3 diag_efs_write.py /dev/ttyUSB3 /nv/item_files/rfnv/00028874 /tmp/00028874_2ant 100777
+mmcli -m $M --command='AT+RESET'
+```
+
+如果 H69K 已經重開機，`/tmp` 下的 `00028874_2ant` 就不在了，要從筆電的 `backup/fx-00028874_2ant` 重新上傳，或用 `diag_efs_read.py` 從模組的 `/fx/00028874_2ant` 再讀一次。
+
+### Step 45. 4 天線版：測試解除鎖頻（含 B8）
+
+4 天線版組合表裡，和中華電信頻段相關的組合有 `3A4-3A4`、`3A4-3A2-8A2`、`3C4-8A2`、`1A4-3A4`、`3A4-7A4` 等（用 `zlib` 解壓縮後依 NV 28874 的 201/202 型描述子解析）。目前的 B3+B3 本身就對應到 `3A4-3A4`。
+
+測試 A：用 `AT^SLBAND=LTE,2,<原始清單>` 恢復全部頻段，再 `AT+RESET`。
+
+| 項目 | 結果 |
+|---|---|
+| PCell / SCell | B8 10 MHz / B3 10 MHz（沒有 3 載波） |
+| `rx_diversity` | 3（B8 只用 2 路） |
+| RI / CQI | 2 / 9 |
+| H69K 下載 50 MB | **71 Mbps** |
+
+結論：開放 B8 時，網路又把 B8 設為 PCell，速度變差。已改回 `AT^SLBAND=LTE,2,1,3,7` 並 `AT+RESET`，重新連上後是 B3 20 MHz + B3 10 MHz。

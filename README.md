@@ -7,6 +7,7 @@
 - 切換到 GCF carrier config，註冊中華電信
 - 建立 4G WAN
 - 載波聚合排查、鎖定頻段、測試天線
+- 開機後自動重試 4G 連線與對時
 
 ## 環境
 
@@ -22,7 +23,7 @@
 
 ### `h69k-enable-lan-dhcp.md`
 
-完整的操作步驟（Step 1–43），由本 repo 作者在排查時逐步記錄。分成 Part 1–7，每一步都附指令、輸出和還原方法。
+完整的操作步驟（Step 1–49），由本 repo 作者在排查時逐步記錄。分成 Part 1–8，每一步都附指令、輸出和還原方法。
 
 ### `scripts/`
 
@@ -37,6 +38,12 @@
 | `diag_efs_stat.py` | 用 EFS2 STAT（cmd 15）查詢 EFS 檔案的權限、大小、時間戳 | 否 |
 | `diag_efs_write.py` | 用 EFS2 OPEN（`0o1101`）、WRITE（cmd 5，每次 1024 bytes）、CLOSE，把本機檔案寫成 EFS 檔案 | **是** |
 | `at_query.py` | 用 raw tty 送 AT 指令。ModemManager 佔用 AT 埠時會讀不到回應，這種情況請改用 `mmcli --command`（MM 要開 debug 模式） | 看送什麼指令 |
+
+另有一支 shell 腳本，裝在 H69K 上由 `/etc/rc.local` 開機時背景執行：
+
+| 檔案 | 用途 | 會不會寫入模組 |
+|---|---|---|
+| `wwan-boot-retry.sh` | 開機後每 15 秒檢查 wwan，沒連上就 `ifup wwan`（最多約 5 分鐘）；連上後 NTP 對時、寫回 RTC、重啟 sysntpd | 否 |
 
 封包格式的參考來源：
 
@@ -78,6 +85,7 @@ python3 scripts/diag_efs_read.py /dev/ttyUSB3 /policyman/carrier_policy.xml carr
 | 換成 4 天線組合表 | 把 `/fx/00028874_4ant` 寫到 `/nv/item_files/rfnv/00028874`，`rx_diversity` 由 3 變成 15，速度約 114 Mbps（chain 2、3 大多仍為 -256） | Step 44 |
 | 解除鎖頻（含 B8） | PCell 又回到 B8，速度約 71 Mbps，已改回鎖定 B1/B3/B7 | Step 45 |
 | 只開 B1、B7 | 只有 B7 10 MHz 單載波，4 路接收都有數值，但速度約 33 Mbps，已改回鎖定 B1/B3/B7 | Step 46 |
+| 開機後 4G 沒連上、時間錯 | netifd 在模組讀到 SIM 前啟動 wwan（`SIM missing`）且不重試，ntpd 也因沒網路對時失敗。用 `rc.local` 背景跑 `wwan-boot-retry.sh` 重試 `ifup wwan` 並對時，重開實測約 1 分鐘連上；時區改為 `Asia/Taipei` | Part 8 Step 47–49 |
 
 ## 參考資料
 

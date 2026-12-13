@@ -754,7 +754,7 @@ dmesg | grep -c usbmode            # 0
 | usbmode | 不再干擾模組 |
 | 系統時間 | 經 4G 自動 NTP 對時，正確 |
 
-開機約 1 分鐘內 4G 就自動連上，H69K 本身可上網。LAN 端裝置在開機初期曾 ping 不通，約 1 分鐘後恢復正常（推測為防火牆載入時序，未深究）。
+開機約 1 分鐘內 4G 就自動連上，H69K 本身可上網。（後來的重開機曾出現 wwan 因 `SIM missing` 沒連上、也沒對時的情況，處理方式見 Part 8。）LAN 端裝置在開機初期曾 ping 不通，約 1 分鐘後恢復正常（推測為防火牆載入時序，未深究）。
 
 注意：重開後筆電從 H69K 拿到的預設路由 metric 為 100，低於 Wi-Fi 的 600，**筆電的預設上網會改走 H69K 的 4G**，會消耗行動數據。
 
@@ -999,3 +999,118 @@ mmcli -m $M --command='AT+RESET'
 - 4 天線組合表確實讓 4 路接收都動起來，天線 2、3 也有接收到訊號。B3 時 chain 2、3 大多為 -256，原因未查。
 - 這個位置的 B7 只有 10 MHz、訊號較弱，也沒有和 B1 聚合，比 B3+B3 慢很多。
 - 已改回 `AT^SLBAND=LTE,2,1,3,7` 並 `AT+RESET`，重新連上後是 B3 20 MHz + B3 10 MHz。
+
+---
+
+## Part 8：開機後 4G 自動重試與對時
+
+測試環境：MacBook Air M2，USB 網卡 AX88179B（macOS 介面 `en11`）接 H69K LAN，從 DHCP 拿到 `192.168.100.226`。
+
+### 症狀
+
+- Mac 能 ping、SSH、開 H69K 網頁，但經 H69K 連不到外網
+- H69K 沒有預設路由；`ifstatus wwan` 為 `"up": false`，錯誤 `MM_FAILED_REASON_SIM_MISSING`
+- H69K 系統時間與 RTC 慢約 12 小時 17 分（offset `+44220 s`）
+
+`logread` 顯示開機時 netifd 太早啟動 wwan，模組尚未讀到 SIM：
+
+```
+netifd: wwan (10667): SIM missing
+netifd: Interface 'wwan' is now down
+```
+
+之後 netifd 不會再重試（`autostart: false`）。此時 SIM 其實已正常（`mmcli -i 0` 讀得到 IMSI，`--dms-get-operating-mode` 為 `online`），手動 `ifup wwan` 即可連上。ntpd 也因為開機時沒有網路而對時失敗。
+
+Step 37 那次重開剛好沒遇到；這是開機時序問題，時好時壞。
+
+### Step 47. Mac 端：Wi-Fi 排在 USB 網卡前面
+
+`en11` 從 H69K 拿到 router，macOS 預設路由可能改走 H69K（4G 數據）。到「系統設定 > 網路 > ⋯ > 設定服務順序⋯」把 Wi-Fi 拖到 AX88179B 上面，或：
+
+```sh
+networksetup -listnetworkserviceorder
+sudo networksetup -ordernetworkservices "Wi-Fi" "AX88179B" ...   # 列出全部服務
+route -n get default | grep interface                            # en0
+```
+
+測試經 H69K 上網時指定介面：
+
+```sh
+ping -b en11 -c3 8.8.8.8
+curl --interface en11 -o /dev/null -w '%{http_code}\n' http://example.com/
+```
+
+### Step 48. 時區改成 Asia/Taipei
+
+```sh
+uci set system.@system[0].zonename='Asia/Taipei'
+uci set system.@system[0].timezone='CST-8'
+uci commit system
+/etc/init.d/system reload
+date        # ... CST 2026
+```
+
+原本是 `Asia/Shanghai`，同為 UTC+8，時間不變。
+
+手動對時並寫回 RTC（RTC 存 UTC）：
+
+```sh
+ntpd -q -n -p 0.cn.pool.ntp.org -p time.google.com
+/etc/init.d/sysntpd restart
+hwclock -w -u
+cat /sys/class/rtc/rtc0/time     # 原始值，應為 UTC
+```
+
+注意：busybox `hwclock -r -u` 讀回時會顯示成本地時間（多 8 小時），以 `/sys/class/rtc/rtc0/time` 為準。
+
+### Step 49. 開機自動重試 ifup wwan 並對時
+
+腳本：[`scripts/wwan-boot-retry.sh`](scripts/wwan-boot-retry.sh)
+
+- 每 15 秒檢查 `ifstatus wwan`，沒連上就 `ifup wwan`，最多 20 次（約 5 分鐘）
+- 連上後用 `uci get system.ntp.server` 的伺服器跑 `ntpd -q`，成功則 `hwclock -w -u`，最後重啟 sysntpd
+- 以 `logger -t wwan-boot-retry` 記錄
+
+安裝（從 Mac 執行）：
+
+```sh
+ssh root@192.168.100.1 'cat > /usr/sbin/wwan-boot-retry.sh && chmod 755 /usr/sbin/wwan-boot-retry.sh' < scripts/wwan-boot-retry.sh
+ssh root@192.168.100.1 'cp /etc/rc.local /etc/rc.local.bak-before-wwan-retry'
+```
+
+在 H69K 的 `/etc/rc.local` 的 `exit 0` 前加一行（背景執行，避免卡住開機）：
+
+```sh
+/usr/sbin/wwan-boot-retry.sh &
+
+exit 0
+```
+
+`rc.local` 在所有 init 腳本跑完後執行一次（由 `/etc/init.d/done` 呼叫），也可在網頁「系統 > 啟動項 > 本機啟動指令碼」編輯。
+
+重開機驗證：
+
+```sh
+logread -e wwan-boot-retry
+logread | grep -E "Interface .wwan."
+ifstatus wwan | grep -E '"up"|"address"'
+```
+
+實測（10:05:31 reboot）：
+
+| 時間 | 事件 |
+|---|---|
+| 10:06:09 | netifd 第一次啟動 wwan，失敗（開機時序問題重現） |
+| 10:06:14 | retry 第 1 次 `ifup wwan`，失敗 |
+| 10:06:30 | retry 第 2 次 `ifup wwan` |
+| 10:06:33 | wwan up，中華電信 LTE，IP `10.40.202.191` |
+| 10:06:48 | NTP 對時成功，寫回 RTC，sysntpd 重啟 |
+
+開機約 1 分鐘內 4G 連上、時間正確，Mac 經 `en11` ping 8.8.8.8 正常。
+
+### 還原
+
+```sh
+cp /etc/rc.local.bak-before-wwan-retry /etc/rc.local
+rm /usr/sbin/wwan-boot-retry.sh
+```

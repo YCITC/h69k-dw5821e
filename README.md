@@ -55,11 +55,12 @@ done
 - [bkerler/edl `qc_diag.py`](https://github.com/bkerler/edl/blob/2ce7cf2d8e7767e0d7f1bba9b25905a5095f85c4/edlclient/Tools/qc_diag.py)：EFS2 指令編號、`efs_open`、`efs_close`、`efs_read` 的封包格式。注意 edl 的 `efs_read` 誤用了 cmd 5（WRITE），本 repo 改用 cmd 4。
 - [P1sec/QCSuper `efs_shell_commands`](https://github.com/P1sec/QCSuper/tree/65e14771804cec8fe70ffb55552da9d85721f0eb/src/qcsuper/modules/efs_shell_commands)：EFS 的 OPEN、WRITE、CLOSE、UNLINK 封包格式（`put.py`、`rm.py`）
 
-另有一支 shell 腳本，裝在 H69K 上由 `/etc/rc.local` 開機時背景執行：
+另有 shell 腳本在 H69K 上執行：
 
 | 檔案 | 用途 | 會不會寫入模組 |
 |---|---|---|
 | `wwan-boot-retry.sh` | 開機後每 15 秒檢查 wwan，沒連上就 `ifup wwan`（最多約 5 分鐘）；連上後 NTP 對時、寫回 RTC、重啟 sysntpd | 否 |
+| `ca-band-screen.sh` | 鎖頻段篩選：依序切換 `AT^SLBAND` 頻段、`AT+RESET`、等 wwan、跑 Speedtest 並取樣 CA，結果寫入 `summary.tsv`，最後改回 `1,3,7`。可用 `SETS`、`ROUNDS`、`OUT` 環境變數覆蓋，`DRY=1` 乾跑（見 Part 7 Step 12） | 否（只改頻段設定） |
 
 在筆電上執行（不需連模組）：
 
@@ -116,6 +117,8 @@ ssh root@192.168.100.1 'cat /tmp/carrier_policy.xml' > carrier_policy.xml
 | 解除鎖頻（含 B8） | PCell 又回到 B8，速度約 71 Mbps，已改回鎖定 B1/B3/B7 | Part 7 Step 8 |
 | 只開 B1、B7 | 只有 B7 10 MHz 單載波，4 路接收都有數值，但速度約 33 Mbps，已改回鎖定 B1/B3/B7 | Part 7 Step 9 |
 | 再次測速（2026-12-13） | 同樣鎖 B1/B3/B7，網路改配 3CA（B7 20 + B3 20 + B7 10 MHz，50 MHz），H69K 54–134 Mbps；RI 1、PCell 只開 2 路接收 | Part 7 Step 10 |
+| Speedtest CLI（Ookla） | 同一組 3CA，下載 184 Mbps、上傳 17 Mbps，比單一連線的 `curl` 高約 40%；下載中延遲平均 623 ms（bufferbloat） | Part 7 Step 11 |
+| 建議鎖頻（中華電信，雙北） | 鎖定 B1/B3/B7 最適合：5 組頻段鎖定實測 CA 都相同、速度無明顯差異，且可避免 B8 搶 PCell | Part 7 Step 12、建議設定 |
 | 開機後 4G 沒連上、時間錯 | netifd 在模組讀到 SIM 前啟動 wwan（`SIM missing`）且不重試，ntpd 也因沒網路對時失敗。用 `rc.local` 背景跑 `wwan-boot-retry.sh` 重試 `ifup wwan` 並對時，重開實測約 1 分鐘連上；時區改為 `Asia/Taipei` | Part 8 Step 1–2 |
 
 ## 參考資料

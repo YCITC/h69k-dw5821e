@@ -1,6 +1,6 @@
 # H69K (iStoreOS) 網路設定與排查：LAN DHCP、純 LAN、4G 模組（脫離 FTM、4G WAN）
 
-環境：H69K，iStoreOS 25.12.6（rockchip/armv8）；Part 1–7 用筆電 Ubuntu + NetworkManager，USB 網卡 `enx6c1ff725d661` 接 H69K；Part 8 改用 MacBook Air M2，同一張 USB 網卡（AX88179B，MAC `6c:1f:f7:25:d6:61`），macOS 介面名稱為 `en11`。
+環境：H69K，iStoreOS 25.12.6（rockchip/armv8）；電腦端指令以 Ubuntu + NetworkManager 為例，USB 網卡 `enx6c1ff725d661` 接 H69K。
 
 ## 症狀
 
@@ -717,13 +717,9 @@ ip route | grep default
 # H69K
 ping -c3 8.8.8.8                     # 0% loss, avg ~39 ms
 nslookup www.google.com              # 正常解析
-
-# 筆電（強制走接 H69K 的網卡）
-ping -I enx6c1ff725d661 -c3 8.8.8.8  # 0% loss, avg ~45 ms
-curl --interface enx6c1ff725d661 -o /dev/null -w '%{http_code}\n' http://example.com/   # 200
 ```
 
-H69K 本身與 LAN 端裝置都能透過 4G 上網。
+H69K 本身能透過 4G 上網。
 
 ### 還原（移除 4G WAN）
 
@@ -758,13 +754,13 @@ dmesg | grep -c usbmode            # 0
 
 開機約 1 分鐘內 4G 就自動連上，H69K 本身可上網。（後來的重開機曾出現 wwan 因 `SIM missing` 沒連上、也沒對時的情況，處理方式見 Part 8。）LAN 端裝置在開機初期曾 ping 不通，約 1 分鐘後恢復正常（推測為防火牆載入時序，未深究）。
 
-注意：重開後筆電從 H69K 拿到的預設路由 metric 為 100，低於 Wi-Fi 的 600，**筆電的預設上網會改走 H69K 的 4G**，會消耗行動數據。
+注意：H69K 的 DHCP 會發預設閘道給 LAN 端，同時接 Wi-Fi 的電腦可能改走 H69K 的 4G 上網，會消耗行動數據。
 
 ---
 
 ## Part 7：4G 速度排查（載波聚合）
 
-現象：同一張中華電信 4G SIM，Pixel 10 測速 263 Mbps，筆電經 H69K 只有 80 Mbps。
+現象：同一張中華電信 4G SIM，手機測速 263 Mbps，經 H69K 只有約 80 Mbps。
 
 ### Step 1. 確認瓶頸在 4G 這段
 
@@ -774,7 +770,7 @@ curl -s -o /dev/null -w '%{speed_download} B/s\n' 'https://speed.cloudflare.com/
 # 8968339 B/s ≈ 72 Mbps
 ```
 
-H69K 本身就只有約 72 Mbps，與筆電經 NAT 的 80 Mbps 相當，NAT / 筆電不是瓶頸。模組走 USB 2.0（480 Mbps），也不是目前的瓶頸。
+H69K 本身直接下載就只有約 72 Mbps，所以瓶頸在 4G 這段，不在 LAN 端。模組走 USB 2.0（480 Mbps），也不是目前的瓶頸。
 
 ### Step 2. 用 AT 指令查載波聚合（ModemManager debug 模式）
 
@@ -811,13 +807,13 @@ SCC1 info: Band is LTE_B3, Band_width is 10.0 MHz
 | 總頻寬 | 20 MHz |
 | `rx_diversity` | `3 (-74.2, -81.3, -256, -256)`：B8 只用 2 路接收 |
 | RI | 1（單一資料流） |
-| CQI | 閒置 13，下載中 3 |
+| CQI | 閒置 13，下載中 3（`AT^DEBUG?` 單次取樣；未確認是哪個載波的 CQI，CQI 3 單獨看撐不到 72 Mbps，僅供參考） |
 
 判讀：
 
 - 只聚合 B8 10 MHz + B3 10 MHz，總頻寬小，且 RI = 1，理論速度約 70–80 Mbps，與實測吻合
 - B8 只用 2 路接收屬正常（經銷商資料：DW5821e 的 B8 為 2x2，非官方）
-- T77W968 原廠 CA 組合中，含 B8 的都至少 3CA（如 1-3-8、3-7-8），沒有 B8 的 2CA 組合（cacombos.com）
+- T77W968 原廠 CA 組合中，含 B8 的都至少 3CA（如 1-3-8、3-7-8），沒有 B8 的 2CA 組合（cacombos.com；本機組合表解析結果相同，見 `combos/00028874_2ant.txt`）。實際連上的 B8+B3 2CA 應是從 `1A-3A-3A-8A` 等較大組合退一步（fallback）得到的（未驗證）
 - 改善方向：讓 B3 / B7 當 PCell、提升 RI（天線擺放）
 
 ### Step 3. 鎖定 LTE 頻段為 B1 / B3 / B7（不讓 B8 當 PCell）
@@ -920,7 +916,7 @@ md5sum /tmp/00028874.bin /tmp/00028874_2ant /tmp/00028874_4ant /tmp/carrier_poli
 | 檔案 | 大小 | MD5 | 說明 |
 |---|---|---|---|
 | `/nv/item_files/rfnv/00028874`（使用中） | 1272 | `4ca87cb3…` | |
-| `/fx/00028874_2ant` | 1272 | `4ca87cb3…` | **與使用中相同** → 目前是 2 天線版 |
+| `/fx/00028874_2ant` | 1272 | `4ca87cb3…` | **與當時使用中的相同** → 當時是 2 天線版 |
 | `/fx/00028874_4ant` | 2598 | `5ddacfb9…` | 與社群 repo 的 `00028874_4ant` 相同 |
 | `/policyman/carrier_policy.xml` | 44245 | `04da867e…` | 含多組 `ca_band_combos` |
 
@@ -941,7 +937,9 @@ ssh root@192.168.100.1 'cat /tmp/carrier_policy.xml' > carrier_policy.xml
 
 ### Step 7. 把 CA 組合檔換成 Foxconn 原廠 4 天線版
 
-先查原檔的權限（唯讀，`scripts/diag_efs_stat.py`），四個檔案都是 `mode=100777`，`mtime=315964800`（1980-01-06，出廠後沒有改過）。
+先查原檔的權限（唯讀，`scripts/diag_efs_stat.py`）。`/nv/item_files/rfnv/00028874`、`/fx/00028874_2ant`、`/fx/00028874_4ant`、`/policyman/carrier_policy.xml` 四個檔案都是 `mode=100777`，`mtime=315964800`（1980-01-06）。
+
+注意：mtime 不能用來判斷檔案有沒有被改過。2026-12-13 再查一次，`00028874` 寫入 4 天線版之後（size 已變成 2598），mtime 仍是 315964800，表示模組寫 EFS 時不會更新 mtime。
 
 ```sh
 cd /tmp
@@ -968,7 +966,7 @@ mmcli -m $M --command='AT+RESET'
 
 注意：
 
-- 4 路接收已經啟用，但 chain 2、3 大部分時間仍是 -256，原因未查。可能和 4 天線版的組合表只有 `1A4-3A4`、`3A4-7A4` 這類 B1/B7+B3 的組合，沒有 B3 頻段內的組合有關（未驗證）。
+- 4 路接收已經啟用，但 chain 2、3 大部分時間仍是 -256，原因未查。不是因為組合表缺少 B3 頻段內的組合：4 天線版有 `3A4-3A4`、`3A4-3A2-7A2`、`3C4-7A2` 等（見 Step 8、`combos/00028874_4ant.txt`）。實際用幾層由網路決定，要查需看模組回報的 UE capability。
 - 拔天線測試時的天線 2、3，對應的應該就是 chain 2、3（未驗證）。
 
 還原成 2 天線版：
@@ -982,7 +980,18 @@ mmcli -m $M --command='AT+RESET'
 
 ### Step 8. 4 天線版：測試解除鎖頻（含 B8）
 
-4 天線版組合表裡，和中華電信頻段相關的組合有 `3A4-3A4`、`3A4-3A2-8A2`、`3C4-8A2`、`1A4-3A4`、`3A4-7A4` 等（用 `zlib` 解壓縮後依 NV 28874 的 201/202 型描述子解析）。目前的 B3+B3 本身就對應到 `3A4-3A4`。
+4 天線版組合表裡，和中華電信頻段相關的組合有 `3A4-3A4`、`3A4-3A2-8A2`、`3C4-8A2`、`1A4-3A4`、`3A4-7A4` 等。當時的 B3+B3 本身就對應到 `3A4-3A4`。
+
+解析方式：`python3 scripts/nv28874_parse.py backup/fx-00028874_4ant 1,3,7,8,28`（zlib 解壓縮後依 NV 28874 的 DL 137/201/333、UL 138/202/334 描述子解析；4 天線版有 137 型 125 筆、201 型 292 筆、138 型 855 筆）。完整清單在 `combos/`。
+
+| 中華電信頻段（B1/B3/B7/B8/B28）的 DL 組合 | 4 天線版 | 2 天線版 |
+|---|---|---|
+| 2 載波 | 8B、1A4-3A4、1A4-7A4、3A4-3A4、3A4-7A4、7A4-7A4 | 8B |
+| 3 載波 | 28 組，每組只有一個載波是 4 層（如 3A4-7A2-7A2、3A2-7A4-7A2、3A2-7C4、3C4-8A2） | 3A-7B、3C-7A、7B-28A、7C-28A |
+| 4 載波 | 2 天線版的 10 組 + 6 組帶層數（如 1A4-3A2-7C2） | 10 組（如 3A-3A-7A-7A、3A-7A-7A-8A、3C-7C） |
+| 5 載波 | 1A-3A-7C-28A、1A-3C-7C、3C-7C-28A | 同左 |
+
+兩份都沒有 `3A-8A` 這種 B8 的 2 載波組合（見 Step 2）。
 
 測試 A：用 `AT^SLBAND=LTE,2,<原始清單>` 恢復全部頻段，再 `AT+RESET`。
 
@@ -1009,19 +1018,45 @@ mmcli -m $M --command='AT+RESET'
 
 結論：
 
-- 4 天線組合表確實讓 4 路接收都動起來，天線 2、3 也有接收到訊號。B3 時 chain 2、3 大多為 -256，原因未查。
+- 在 B7 單載波（沒有 CA）時觀察到 4 路接收都有數值，天線 2、3 也有接收到訊號。B3 時 chain 2、3 大多為 -256，原因未查。
+- 不能據此斷定 4 路接收是 4 天線組合表帶來的：單載波不在 CA 組合表的範圍內，也沒有在 2 天線版下測過 B7 單載波作對照。Step 10 中 B7 當 PCell（3CA）時 `rx_diversity` 又只有 3。
 - 這個位置的 B7 只有 10 MHz、訊號較弱，也沒有和 B1 聚合，比 B3+B3 慢很多。
 - 已改回 `AT^SLBAND=LTE,2,1,3,7` 並 `AT+RESET`，重新連上後是 B3 20 MHz + B3 10 MHz。
+
+### Step 10. 再次測速（2026-12-13，4 天線版、鎖定 B1/B3/B7）
+
+H69K 重開機後、4G 由 `wwan-boot-retry.sh` 帶起來（Part 8），頻段仍鎖定 B1/B3/B7，組合表讀回確認仍為 4 天線版（MD5 `5ddacfb9…`）。
+
+```sh
+# H69K
+mmcli -m $M --command='AT^CA_INFO?'
+curl -s -o /dev/null -w '%{speed_download} B/s\n' 'https://speed.cloudflare.com/__down?bytes=50000000'
+mmcli -m $M --command='AT^DEBUG?'
+```
+
+| 項目 | 結果 |
+|---|---|
+| CA | **3CA，50 MHz**：PCell B7 20 MHz + SCell B3 20 MHz + SCell B7 10 MHz |
+| 對應組合 | `3A2-7A4-7A2`、`3A4-7A2-7A2`，或 `3A2-7C4`、`3A4-7C2`（若兩個 B7 載波相鄰） |
+| RSRP / SNR | PCell -94.8 dBm / 17 dB；另一載波 -78.8 dBm / 21.6 dB |
+| RI | 1 |
+| `rx_diversity`（PCell） | 3（只開 2 路） |
+| H69K 下載 50 MB（3 次） | 53.7 / 134.1 / 108.8 Mbps |
+
+判讀：
+
+- 同樣鎖 B1/B3/B7，這次網路配的是 B7 PCell 的 3CA，和 Step 8、9 結尾的 B3+B3 不同；載波組合由網路決定，會變動。
+- 總頻寬比 B3+B3（30 MHz）大，最高到 134 Mbps，但 RI 1、PCell 只開 2 路接收，速度起伏大。
+- 組合表允許 B7 PCell 用 4 層（`3A2-7A4-7A2`），實際只有 2 路，原因光看組合表無法解釋（未查）。
+- 約用掉 250 MB 行動數據。
 
 ---
 
 ## Part 8：開機後 4G 自動重試與對時
 
-測試環境：MacBook Air M2，USB 網卡 AX88179B（macOS 介面 `en11`）接 H69K LAN，從 DHCP 拿到 `192.168.100.226`。
-
 ### 症狀
 
-- Mac 能 ping、SSH、開 H69K 網頁，但經 H69K 連不到外網
+- LAN 端能 ping、SSH、開 H69K 網頁，但經 H69K 連不到外網
 - H69K 沒有預設路由；`ifstatus wwan` 為 `"up": false`，錯誤 `MM_FAILED_REASON_SIM_MISSING`
 - H69K 系統時間與 RTC 慢約 12 小時 17 分（offset `+44220 s`）
 
@@ -1036,24 +1071,7 @@ netifd: Interface 'wwan' is now down
 
 Part 6 Step 4 那次重開剛好沒遇到；這是開機時序問題，時好時壞。
 
-### Step 1. Mac 端：Wi-Fi 排在 USB 網卡前面
-
-`en11` 從 H69K 拿到 router，macOS 預設路由可能改走 H69K（4G 數據）。到「系統設定 > 網路 > ⋯ > 設定服務順序⋯」把 Wi-Fi 拖到 AX88179B 上面，或：
-
-```sh
-networksetup -listnetworkserviceorder
-sudo networksetup -ordernetworkservices "Wi-Fi" "AX88179B" ...   # 列出全部服務
-route -n get default | grep interface                            # en0
-```
-
-測試經 H69K 上網時指定介面：
-
-```sh
-ping -b en11 -c3 8.8.8.8
-curl --interface en11 -o /dev/null -w '%{http_code}\n' http://example.com/
-```
-
-### Step 2. 時區改成 Asia/Taipei
+### Step 1. 時區改成 Asia/Taipei
 
 ```sh
 uci set system.@system[0].zonename='Asia/Taipei'
@@ -1076,7 +1094,7 @@ cat /sys/class/rtc/rtc0/time     # 原始值，應為 UTC
 
 注意：busybox `hwclock -r -u` 讀回時會顯示成本地時間（多 8 小時），以 `/sys/class/rtc/rtc0/time` 為準。
 
-### Step 3. 開機自動重試 ifup wwan 並對時
+### Step 2. 開機自動重試 ifup wwan 並對時
 
 腳本：[`scripts/wwan-boot-retry.sh`](scripts/wwan-boot-retry.sh)
 
@@ -1084,7 +1102,7 @@ cat /sys/class/rtc/rtc0/time     # 原始值，應為 UTC
 - 連上後用 `uci get system.ntp.server` 的伺服器跑 `ntpd -q`，成功則 `hwclock -w -u`，最後重啟 sysntpd
 - 以 `logger -t wwan-boot-retry` 記錄
 
-安裝（從 Mac 執行）：
+安裝（在 repo 目錄執行）：
 
 ```sh
 ssh root@192.168.100.1 'cat > /usr/sbin/wwan-boot-retry.sh && chmod 755 /usr/sbin/wwan-boot-retry.sh' < scripts/wwan-boot-retry.sh
@@ -1119,7 +1137,7 @@ ifstatus wwan | grep -E '"up"|"address"'
 | 10:06:33 | wwan up，中華電信 LTE，IP `10.40.202.191` |
 | 10:06:48 | NTP 對時成功，寫回 RTC，sysntpd 重啟 |
 
-開機約 1 分鐘內 4G 連上、時間正確，Mac 經 `en11` ping 8.8.8.8 正常。
+開機約 1 分鐘內 4G 連上、時間正確。
 
 ### 還原
 

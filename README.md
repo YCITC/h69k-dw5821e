@@ -18,12 +18,14 @@
 | 模組 | Dell DW5821e / Foxconn T77W968，USB `413c:81d7`，MBIM 模式 |
 | 韌體 | `T77W968.F1.0.0.5.2.GC.013`（carrier config 由 Verizon 切成 GCF） |
 | SIM | 中華電信，只有 LTE |
+| ModemManager | 維持 debug 模式（`LOG_LEVEL="DEBUG"`），以便用 `mmcli --command` 送 AT 指令；還原見 Part 7 Step 2 |
+| 測試電腦 | Part 1–7：Ubuntu 筆電；Part 8：MacBook Air M2。同一張 USB 網卡 AX88179B 接 H69K LAN |
 
 ## 檔案
 
 ### `h69k-enable-lan-dhcp.md`
 
-完整的操作步驟（Step 1–49），由本 repo 作者在排查時逐步記錄。分成 Part 1–8，每一步都附指令、輸出和還原方法。
+完整的操作步驟，由本 repo 作者在排查時逐步記錄。分成 Part 1–8，每個 Part 的 Step 都從 1 開始編號（引用時寫成「Part 5 Step 5」），每一步都附指令、輸出和還原方法。
 
 ### `scripts/`
 
@@ -79,13 +81,13 @@ python3 scripts/diag_efs_read.py /dev/ttyUSB3 /policyman/carrier_policy.xml carr
 |---|---|---|
 | 模組沒有出現 MBIM 介面 | `/etc/usb-mode.json` 裡 `413c:81d7` 的規則（`"config": 0`）會讓 USB 停在未設定狀態，刪掉那條規則就好 | Part 4 |
 | 模組停在 FTM（CFUN=5） | 把 NV 2497（Foxconn QTUNER 旗標）從 `0x4C` 寫成 `0x01`，再 reset | Part 5 |
-| 無法註冊中華電信 | 用 PDC 把 carrier config 從 Verizon 切成 GCF | Part 5 Step 33 |
-| 速度 72 Mbps | PCell 是 B8 10 MHz、RI 1。用 `AT^SLBAND=LTE,2,1,3,7` 鎖頻後，PCell 變成 B3 20 MHz、RI 2，速度約 96 Mbps | Part 7 Step 38–40 |
-| 4 根天線只用到 2 根 | 逐根拔天線測試，確認只有 chain 0、1 有作用，原因是模組用的是 2 天線組合表 | Step 41–43 |
-| 換成 4 天線組合表 | 把 `/fx/00028874_4ant` 寫到 `/nv/item_files/rfnv/00028874`，`rx_diversity` 由 3 變成 15，速度約 114 Mbps（chain 2、3 大多仍為 -256） | Step 44 |
-| 解除鎖頻（含 B8） | PCell 又回到 B8，速度約 71 Mbps，已改回鎖定 B1/B3/B7 | Step 45 |
-| 只開 B1、B7 | 只有 B7 10 MHz 單載波，4 路接收都有數值，但速度約 33 Mbps，已改回鎖定 B1/B3/B7 | Step 46 |
-| 開機後 4G 沒連上、時間錯 | netifd 在模組讀到 SIM 前啟動 wwan（`SIM missing`）且不重試，ntpd 也因沒網路對時失敗。用 `rc.local` 背景跑 `wwan-boot-retry.sh` 重試 `ifup wwan` 並對時，重開實測約 1 分鐘連上；時區改為 `Asia/Taipei` | Part 8 Step 47–49 |
+| 無法註冊中華電信 | 用 PDC 把 carrier config 從 Verizon 切成 GCF | Part 5 Step 9 |
+| 速度 72 Mbps | PCell 是 B8 10 MHz、RI 1。用 `AT^SLBAND=LTE,2,1,3,7` 鎖頻後，PCell 變成 B3 20 MHz、RI 2，速度約 96 Mbps；鎖頻設定重開後會保留 | Part 7 Step 1–3 |
+| 4 根天線只用到 2 根 | 逐根拔天線測試，確認只有 chain 0、1 有作用。模組用的是 2 天線組合表（`rx_diversity: 3`），這是原因之一；換成 4 天線版後 chain 2、3 仍大多為 -256，所以不是唯一原因 | Part 7 Step 4–6 |
+| 換成 4 天線組合表 | 把 `/fx/00028874_4ant` 寫到 `/nv/item_files/rfnv/00028874`，`rx_diversity` 由 3 變成 15，速度約 114 Mbps（chain 2、3 大多仍為 -256） | Part 7 Step 7 |
+| 解除鎖頻（含 B8） | PCell 又回到 B8，速度約 71 Mbps，已改回鎖定 B1/B3/B7 | Part 7 Step 8 |
+| 只開 B1、B7 | 只有 B7 10 MHz 單載波，4 路接收都有數值，但速度約 33 Mbps，已改回鎖定 B1/B3/B7 | Part 7 Step 9 |
+| 開機後 4G 沒連上、時間錯 | netifd 在模組讀到 SIM 前啟動 wwan（`SIM missing`）且不重試，ntpd 也因沒網路對時失敗。用 `rc.local` 背景跑 `wwan-boot-retry.sh` 重試 `ifup wwan` 並對時，重開實測約 1 分鐘連上；時區改為 `Asia/Taipei` | Part 8 Step 1–3 |
 
 ## 參考資料
 
